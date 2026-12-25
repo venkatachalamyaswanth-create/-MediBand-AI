@@ -1,0 +1,18 @@
+node_modules/
+dist/
+backend/.venv/
+backend/__pycache__/
+backend/**/*.pyc
+backend/mediband.db
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/.env
+.env
+.DS_Store
+#Additional security rules
+backend/venv/
+**/__pycache__/
+**/*.pyc
+*.db
+.env*
+!.env.example
