@@ -1,42 +1,83 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from uuid import uuid4
+import mimetypes
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from sqlalchemy import select, desc
+from sqlalchemy.orm import Session
+
+from app.core.config import APP_ENV, CORS_ORIGINS, MAX_UPLOAD_BYTES, UPLOAD_DIR
+from app.db import Base, SessionLocal, engine, get_db
+from app.dependencies import get_current_user, require_roles
+from app.models import AuditLog, Consent, DoctorNote, EmergencyCapsule, HealthReading, Hospital, MedicalRecord, PatientProfile, User, utcnow
+from app.schemas import (
+    AdminUserPatch, AlertReviewRequest, CapsuleUpdate, ConsentUpdate, DoctorNoteCreate, HospitalUpdate,
+    LoginRequest, PatientProfileUpdate, RegisterRequest, ReportReviewRequest, TokenResponse, UserResponse,
+)
+from app.security import create_access_token, hash_password, verify_password
+from app.seed import seed_demo_data, seed_simulated_readings
+from app.services.analytics import analyze_readings
+from app.services.crypto import decrypt_payload, encrypt_payload
+from app.services.documents import compare_report, extract_entities, extract_text, sha256_file
+from app.services.memory import build_memory_graph
+
+UTC = timezone.utc
+app = FastAPI(
+    title="MediBand AI API",
+    version="0.1.0",
+    description="Patient health intelligence, medical memory and emergency capsule API. Demo records are synthetic.",
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+@app.on_event("startup")
+def initialize_demo_database():
+    # Quick-start behavior for local development. Production deployments should apply Alembic migrations.
+    if APP_ENV != "production":
+        Base.metadata.create_all(bind=engine)
+        with SessionLocal() as db:
+            seed_demo_data(db)
+
+
+def add_audit(db: Session, actor_id: str | None, action: str, resource: str = "", patient_id: str | None = None, outcome: str = "allowed", details: dict | None = None):
+    db.add(AuditLog(actor_id=actor_id, patient_id=patient_id, action=action, resource=resource, outcome=outcome, details=details or {}))
+    db.flush()
+
+
+def _is_expired(expires_at: datetime | None) -> bool:
+    if not expires_at:
+        return False
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    return expires_at <= datetime.now(UTC)
 
 def authorize_patient(db: Session, actor: User, patient_id: str, scope: str = "medical_history") -> tuple[User, PatientProfile]:
     patient = db.get(User, patient_id)
     profile = db.get(PatientProfile, patient_id)
-
     if not patient or patient.role != "patient" or not profile:
         raise HTTPException(status_code=404, detail="Patient profile not found")
-
+        add_audit(db, actor.id, "Patient record access", scope, patient_id)
+        return patient, profile
     if actor.role == "admin":
         add_audit(db, actor.id, "Administrative patient access", scope, patient_id, details={"role": "admin"})
         return patient, profile
-
-    if actor.role == "patient" and actor.id == patient_id:
-        add_audit(db, actor.id, "Patient record access", scope, patient_id)
-        return patient, profile
-
     if actor.role == "doctor":
-        consent = db.scalar(
-            select(Consent).where(
-                Consent.patient_id == patient_id,
-                Consent.doctor_id == actor.id,
-                Consent.granted.is_(True)
-            )
-        )
-
-        scope_aliases = {
-            "medical_history": {"medical_history"},
-            "reports": {"reports"},
-            "health_trends": {"health_trends"},
-            "emergency_capsule": {"emergency_capsule"}
-        }
-
+        consent = db.scalar(select(Consent).where(Consent.patient_id == patient_id, Consent.doctor_id == actor.id, Consent.granted.is_(True)))
+        scope_aliases = {"medical_history": {"medical_history"}, "reports": {"reports"}, "health_trends": {"health_trends"}, "emergency_capsule": {"emergency_capsule"}}
         allowed_scopes = set(consent.scopes or []) if consent else set()
         has_scope = bool(allowed_scopes.intersection(scope_aliases.get(scope, {scope})))
-
         if consent and not _is_expired(consent.expires_at) and has_scope:
             add_audit(db, actor.id, "Consent-authorized patient access", scope, patient_id, details={"consent_id": consent.id})
             return patient, profile
-
     add_audit(db, actor.id, "Patient access denied", scope, patient_id, outcome="denied", details={"role": actor.role})
     db.commit()
     raise HTTPException(status_code=403, detail="Active patient consent is required for this record")
